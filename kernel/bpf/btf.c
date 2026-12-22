@@ -7371,8 +7371,6 @@ static const struct bpf_raw_tp_null_args raw_tp_null_args[] = {
 	/* amdgpu */
 	{ "amdgpu_vm_bo_map", 0x1 },
 	{ "amdgpu_vm_bo_unmap", 0x1 },
-	/* netfs */
-	{ "netfs_folioq", 0x1 },
 	/* xfs from xfs_defer_pending_class */
 	{ "xfs_defer_create_intent", 0x1 },
 	{ "xfs_defer_cancel_list", 0x1 },
@@ -9418,7 +9416,7 @@ static void btf_vmlinux_inline_lazy_init(void)
 		pr_warn("invalid vmlinux inline BTF link\n");
 		return;
 	}
-	vmlinux_inline_attr = sysfs_btf_add("vmlinux.inline", NULL,
+	vmlinux_inline_attr = sysfs_btf_add("vmlinux.extra", NULL,
 					    vmlinux_inline_link->btf_size, true,
 					    vmlinux_inline_link->module_name);
 	if (IS_ERR(vmlinux_inline_attr)) {
@@ -9546,9 +9544,9 @@ static int btf_module_notify(struct notifier_block *nb, unsigned long op,
 		btf_mod->sysfs_attr = attr;
 
 		if (relocated_inline_data) {
-			char name[MODULE_NAME_LEN + sizeof(".inline")];
+			char name[MODULE_NAME_LEN + sizeof(".extra")];
 
-			snprintf(name, sizeof(name), "%s.inline", mod->name);
+			snprintf(name, sizeof(name), "%s.extra", mod->name);
 			attr = sysfs_btf_add(name, relocated_inline_data,
 					     inline_data_size, false, NULL);
 			if (IS_ERR(attr)) {
