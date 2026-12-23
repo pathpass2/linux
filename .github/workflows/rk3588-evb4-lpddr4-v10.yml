@@ -27,6 +27,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Fix dt-bindings include prefix (stale vendored copy)
+        run: |
+          set -eux
+          # fork 中 scripts/dtc/include-prefixes/dt-bindings 是 Windows 下展开的旧实体拷贝，
+          # 缺上游新增头文件（PCLK_DDR_MON_CH*、media/video-interface-devices.h），dtbs 预处理会失败；
+          # 还原为指向 include/dt-bindings 的符号链接（仅改工作树，不改内核源码）
+          rm -rf scripts/dtc/include-prefixes/dt-bindings
+          ln -s ../../../include/dt-bindings scripts/dtc/include-prefixes/dt-bindings
+          grep -q 'PCLK_DDR_MON_CH0' scripts/dtc/include-prefixes/dt-bindings/clock/rockchip,rk3588-cru.h
+          test -f scripts/dtc/include-prefixes/dt-bindings/media/video-interface-devices.h
+
       - name: Fix Script Permissions
         run: |
           find . -type f -name "*.sh" -exec chmod +x {} \;
@@ -105,14 +116,7 @@ jobs:
       - name: Build eth0-fixed kernel for Rockchip boot.img only (armbian/mainline kernel untouched)
         run: |
           set -e
-          # 1) fork 中 scripts/dtc/include-prefixes/dt-bindings 是 Windows 展开的旧实体拷贝（缺 PCLK_DDR_MON_CH*），
-          #    还原成符号链接，否则 dtbs 预处理 rk3588-base.dtsi 会 Lexical error
-          rm -rf scripts/dtc/include-prefixes/dt-bindings
-          ln -s ../../../include/dt-bindings scripts/dtc/include-prefixes/dt-bindings
-          grep -q 'PCLK_DDR_MON_CH0' scripts/dtc/include-prefixes/dt-bindings/clock/rockchip,rk3588-cru.h \
-            || { echo '::error::dt-bindings still missing PCLK_DDR_MON_CH0'; exit 1; }
-
-          # 2) 只在当前工作树应用两份补丁（不提交、不改 kernel 源码，避免同步上游冲突）
+          # 1) 只在当前工作树应用两份补丁（不提交、不改 kernel 源码，避免同步上游冲突）
           #    0001: rk3588-base.dtsi 把 PLL_CPLL 设 1500MHz -> CLK_GMAC_125M = 1500/12 = 125MHz（否则 1188/12 = 99MHz，DHCP 失败）
           #    0002: clk-pll 改写 CPLL 时 gate 其时钟源（否则卡在 Starting kernel）
           cat > /tmp/rk3588-0001-cpll-1500m.patch <<'PATCH1'
@@ -228,8 +232,6 @@ jobs:
           cmp "${{ runner.temp }}/rk3588-unpatched/Image" arch/arm64/boot/Image
           cmp "${{ runner.temp }}/rk3588-unpatched/System.map" System.map
           git checkout -- arch/arm64/boot/dts/rockchip/rk3588-base.dtsi drivers/clk/rockchip/clk-pll.c
-          rm -f scripts/dtc/include-prefixes/dt-bindings
-          git checkout -- scripts/dtc/include-prefixes/dt-bindings
           echo '--- Rockchip boot.img patched; armbian Image/DTB/System.map restored to unpatched ---'
 
       - name: tar ap6275p_wifi_firmware
