@@ -80,6 +80,124 @@ jobs:
           echo "dtb_path=${{ env.src_path }}/dtbs" >> $GITHUB_ENV
           echo "armbian_file_path=${{ env.src_path }}/armbian_boot_files" >> $GITHUB_ENV
 
+      # 仅修改工作树（不提交到 kernel 源码），方便以后同步上游、合并零冲突
+      - name: Apply rk3588 build-time fixes (dtc headers + eth0 CPLL=1500MHz + CPLL gating)
+        run: |
+          set -e
+          # 1) fork 中 scripts/dtc/include-prefixes/dt-bindings 是 Windows 展开的旧实体拷贝（缺 PCLK_DDR_MON_CH*），
+          #    还原成指向 include/dt-bindings 的符号链接，否则 make dtbs 预处理 rk3588-base.dtsi 会 Lexical error
+          rm -rf scripts/dtc/include-prefixes/dt-bindings
+          ln -s ../../../include/dt-bindings scripts/dtc/include-prefixes/dt-bindings
+          grep -q 'PCLK_DDR_MON_CH0' scripts/dtc/include-prefixes/dt-bindings/clock/rockchip,rk3588-cru.h \
+            || { echo '::error::dt-bindings still missing PCLK_DDR_MON_CH0'; exit 1; }
+
+          # 2) eth0 (gmac1) 修复：只改工作树，不提交仓库
+          #    0001: rk3588-base.dtsi 把 PLL_CPLL 设 1500MHz -> CLK_GMAC_125M = 1500/12 = 125MHz（否则 1188/12 = 99MHz，DHCP 失败）
+          #    0002: clk-pll 改写 CPLL 时 gate 其时钟源（否则卡在 Starting kernel）
+          cat > /tmp/rk3588-0001-cpll-1500m.patch <<'PATCH1'
+          From: pathpass2 <pathpass2@users.noreply.github.com>
+          Subject: [PATCH] rk3588: assign PLL_CPLL to 1500MHz in cru node
+          
+          Rockchip U-Boot leaves CPLL at 1188MHz, so clk_gmac_125m (cpll/12) runs at
+          99MHz and RGMII TX on gmac1 is broken (link up, RX ok, TX frames never get
+          answers, DHCP fails). Add PLL_CPLL to the PLL group of cru assigned-clocks
+          with 1500MHz so the kernel programs CPLL itself (1500/12 = 125MHz).
+          Placed right after PLL_GPLL so downstream assigned clocks are computed
+          against the final CPLL rate.
+          
+          ---
+           arch/arm64/boot/dts/rockchip/rk3588-base.dtsi | 4 ++--
+           1 file changed, 2 insertions(+), 2 deletions(-)
+          
+          --- a/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
+          +++ b/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
+          @@ -745,7 +745,7 @@
+           		assigned-clocks =
+           			<&cru PLL_PPLL>, <&cru PLL_AUPLL>,
+           			<&cru PLL_NPLL>, <&cru PLL_GPLL>,
+          -			<&cru ACLK_CENTER_ROOT>,
+          +			<&cru PLL_CPLL>, <&cru ACLK_CENTER_ROOT>,
+           			<&cru HCLK_CENTER_ROOT>, <&cru ACLK_CENTER_LOW_ROOT>,
+           			<&cru ACLK_TOP_ROOT>, <&cru PCLK_TOP_ROOT>,
+           			<&cru ACLK_LOW_TOP_ROOT>, <&cru PCLK_PMU0_ROOT>,
+          @@ -755,7 +755,7 @@
+           		assigned-clock-rates =
+           			<1100000000>, <786432000>,
+           			<850000000>, <1188000000>,
+          -			<702000000>,
+          +			<1500000000>, <702000000>,
+           			<400000000>, <500000000>,
+           			<800000000>, <100000000>,
+           			<400000000>, <100000000>,
+          PATCH1
+          cat > /tmp/rk3588-0002-clk-pll-cpll-gate.patch <<'PATCH2'
+          From: pathpass2 <pathpass2@users.noreply.github.com>
+          Subject: [PATCH] clk: rockchip: rk3588: gate CPLL source while changing CPLL rate
+          
+          Rockchip U-Boot (commits bd11beba4f99 / 7560cacdd3a6, "fix cpll setting
+          error" / "enable clk_bisr after cpll setting") gates the CPLL source
+          (CRU+0x84c bit1) around every CPLL reprogram. Without this, writing new
+          CPLL parameters (e.g. setting CPLL to 1500 MHz from the DT assigned
+          clocks, needed for the GMAC 125 MHz clock) hangs the RK3588 before the
+          kernel can bring up the serial console ("Starting kernel ...").
+          
+          Port the same gating into rockchip_rk3588_pll_set_params().
+          
+          ---
+          --- a/drivers/clk/rockchip/clk-pll.c	2026-12-23
+          +++ b/drivers/clk/rockchip/clk-pll.c	2026-12-23
+          @@ -942,6 +942,7 @@
+           	struct clk_mux *pll_mux = &pll->pll_mux;
+           	struct rockchip_pll_rate_table cur;
+           	int rate_change_remuxed = 0;
+          +	bool is_cpll = false;
+           	int cur_parent;
+           	int ret;
+           
+          @@ -959,6 +960,18 @@
+           		}
+           	}
+           
+          +	/*
+          +	 * CPLL on RK3588 requires its source to be gated while changing
+          +	 * PLL settings, otherwise the system hangs when reprogramming
+          +	 * CPLL (e.g. to 1500 MHz for the GMAC 125 MHz clock).
+          +	 * Ported from Rockchip U-Boot drivers/clk/rockchip/clk_pll.c
+          +	 * (commits bd11beba4f99 / 7560cacdd3a6).
+          +	 */
+          +	is_cpll = (pll->reg_base - pll->ctx->reg_base == 0x1a0);
+          +	if (is_cpll)
+          +		writel(HIWORD_UPDATE(BIT(1), BIT(1), 0),
+          +		       pll->ctx->reg_base + 0x84c);
+          +
+           	/* set pll power down */
+           	writel(HIWORD_UPDATE(RK3588_PLLCON1_PWRDOWN,
+           			     RK3588_PLLCON1_PWRDOWN, 0),
+          @@ -990,6 +1003,10 @@
+           	if ((pll->type == pll_rk3588) && rate_change_remuxed)
+           		pll_mux_ops->set_parent(&pll_mux->hw, PLL_MODE_NORM);
+           
+          +	if (is_cpll)
+          +		writel(HIWORD_UPDATE(0, BIT(1), 0),
+          +		       pll->ctx->reg_base + 0x84c);
+          +
+           	return ret;
+           }
+           
+          PATCH2
+          for p in /tmp/rk3588-0001-cpll-1500m.patch /tmp/rk3588-0002-clk-pll-cpll-gate.patch; do
+            echo "applying $p"
+            git apply -p1 --whitespace=nowarn "$p" || patch -p1 --fuzz=3 --no-backup-if-mismatch < "$p"
+          done
+          grep -q '<&cru PLL_CPLL>' arch/arm64/boot/dts/rockchip/rk3588-base.dtsi \
+            || { echo '::error::0001 not applied (PLL_CPLL missing)'; exit 1; }
+          grep -q '<1500000000>' arch/arm64/boot/dts/rockchip/rk3588-base.dtsi \
+            || { echo '::error::0001 not applied (1500000000 missing)'; exit 1; }
+          grep -q '0x84c' drivers/clk/rockchip/clk-pll.c \
+            || { echo '::error::0002 not applied (0x84c missing)'; exit 1; }
+          echo '--- applied (working tree only) ---'
+          git --no-pager diff --stat
+
       - name: Build Kernel
         run: |
           mkdir -p ${{ env.armbian_path }}/
