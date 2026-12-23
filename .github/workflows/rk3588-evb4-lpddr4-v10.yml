@@ -228,6 +228,8 @@ jobs:
           cmp "${{ runner.temp }}/rk3588-unpatched/Image" arch/arm64/boot/Image
           cmp "${{ runner.temp }}/rk3588-unpatched/System.map" System.map
           git checkout -- arch/arm64/boot/dts/rockchip/rk3588-base.dtsi drivers/clk/rockchip/clk-pll.c
+          rm -f scripts/dtc/include-prefixes/dt-bindings
+          git checkout -- scripts/dtc/include-prefixes/dt-bindings
           echo '--- Rockchip boot.img patched; armbian Image/DTB/System.map restored to unpatched ---'
 
       - name: tar ap6275p_wifi_firmware
