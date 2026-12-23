@@ -80,18 +80,39 @@ jobs:
           echo "dtb_path=${{ env.src_path }}/dtbs" >> $GITHUB_ENV
           echo "armbian_file_path=${{ env.src_path }}/armbian_boot_files" >> $GITHUB_ENV
 
-      # 仅修改工作树（不提交到 kernel 源码），方便以后同步上游、合并零冲突
-      - name: Apply rk3588 build-time fixes (dtc headers + eth0 CPLL=1500MHz + CPLL gating)
+      - name: Build Kernel
+        run: |
+          mkdir -p ${{ env.armbian_path }}/
+          mkdir -p ${{ env.armbian_file_path }}
+          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- rk3588_defconfig
+          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- dtbs
+          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- rk3588-evb4-lpddr4-v10.img -j$(nproc)
+          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- modules_install INSTALL_MOD_PATH=${{ env.src_path }}/modules
+          mv boot.img rk3588-evb4-lpddr4-v10-boot-${{ env.kernel_main_version }}.img
+          # 保存未打补丁的 kernel 产物：主线 U-Boot（armbian）输出保持原内核/DTB，eth0 修复只进 Rockchip boot.img
+          mkdir -p "${{ runner.temp }}/rk3588-unpatched/dtbs"
+          cp -a arch/arm64/boot/Image System.map "${{ runner.temp }}/rk3588-unpatched/"
+          cp -a arch/arm64/boot/dts/rockchip/*.dtb "${{ runner.temp }}/rk3588-unpatched/dtbs/"
+          cd ${{ env.modules_path }}
+          cd ${{ env.kernel_main_version }}
+          rm -f build source
+          ln -sf /usr/src/linux-headers-${{ env.kernel_main_version }} build
+          cd ${{ env.modules_path }}
+          tar -zcf ${{ env.kernel_main_version }}-modules.tar.gz ${{ env.kernel_main_version }}
+
+      # eth0 (gmac1) 修复只作用于 Rockchip U-Boot 的 update 格式 boot.img；
+      # 主线 U-Boot 用的 armbian 产物保持未修改的 Image/DTB/System.map（只改工作树，不提交 kernel 源码）
+      - name: Build eth0-fixed kernel for Rockchip boot.img only (armbian/mainline kernel untouched)
         run: |
           set -e
           # 1) fork 中 scripts/dtc/include-prefixes/dt-bindings 是 Windows 展开的旧实体拷贝（缺 PCLK_DDR_MON_CH*），
-          #    还原成指向 include/dt-bindings 的符号链接，否则 make dtbs 预处理 rk3588-base.dtsi 会 Lexical error
+          #    还原成符号链接，否则 dtbs 预处理 rk3588-base.dtsi 会 Lexical error
           rm -rf scripts/dtc/include-prefixes/dt-bindings
           ln -s ../../../include/dt-bindings scripts/dtc/include-prefixes/dt-bindings
           grep -q 'PCLK_DDR_MON_CH0' scripts/dtc/include-prefixes/dt-bindings/clock/rockchip,rk3588-cru.h \
             || { echo '::error::dt-bindings still missing PCLK_DDR_MON_CH0'; exit 1; }
 
-          # 2) eth0 (gmac1) 修复：只改工作树，不提交仓库
+          # 2) 只在当前工作树应用两份补丁（不提交、不改 kernel 源码，避免同步上游冲突）
           #    0001: rk3588-base.dtsi 把 PLL_CPLL 设 1500MHz -> CLK_GMAC_125M = 1500/12 = 125MHz（否则 1188/12 = 99MHz，DHCP 失败）
           #    0002: clk-pll 改写 CPLL 时 gate 其时钟源（否则卡在 Starting kernel）
           cat > /tmp/rk3588-0001-cpll-1500m.patch <<'PATCH1'
@@ -195,24 +216,19 @@ jobs:
             || { echo '::error::0001 not applied (1500000000 missing)'; exit 1; }
           grep -q '0x84c' drivers/clk/rockchip/clk-pll.c \
             || { echo '::error::0002 not applied (0x84c missing)'; exit 1; }
-          echo '--- applied (working tree only) ---'
-          git --no-pager diff --stat
 
-      - name: Build Kernel
-        run: |
-          mkdir -p ${{ env.armbian_path }}/
-          mkdir -p ${{ env.armbian_file_path }}
-          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- rk3588_defconfig
-          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- dtbs
-          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- rk3588-evb4-lpddr4-v10.img -j$(nproc)
-          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- modules_install INSTALL_MOD_PATH=${{ env.src_path }}/modules
-          mv boot.img rk3588-evb4-lpddr4-v10-boot-${{ env.kernel_main_version }}.img
-          cd ${{ env.modules_path }}
-          cd ${{ env.kernel_main_version }}
-          rm -f build source
-          ln -sf /usr/src/linux-headers-${{ env.kernel_main_version }} build
-          cd ${{ env.modules_path }}
-          tar -zcf ${{ env.kernel_main_version }}-modules.tar.gz ${{ env.kernel_main_version }}
+          # 3) 只重编 dtb + Image 并打包 Rockchip boot.img；clk 驱动为内建，模块不受补丁影响，无需重编 modules
+          make ARCH=$ARCH CROSS_COMPILE=aarch64-none-linux-gnu- MAKE_MODULES=n rk3588-evb4-lpddr4-v10.img -j$(nproc)
+          mv -f boot.img rk3588-evb4-lpddr4-v10-boot-${{ env.kernel_main_version }}.img
+
+          # 4) 还原主线 armbian 用的未打补丁产物与源码，确保主线 U-Boot 的 kernel 完全不受影响
+          cp -f "${{ runner.temp }}/rk3588-unpatched/Image" arch/arm64/boot/Image
+          cp -f "${{ runner.temp }}/rk3588-unpatched/System.map" System.map
+          cp -f "${{ runner.temp }}/rk3588-unpatched/dtbs/"*.dtb arch/arm64/boot/dts/rockchip/
+          cmp "${{ runner.temp }}/rk3588-unpatched/Image" arch/arm64/boot/Image
+          cmp "${{ runner.temp }}/rk3588-unpatched/System.map" System.map
+          git checkout -- arch/arm64/boot/dts/rockchip/rk3588-base.dtsi drivers/clk/rockchip/clk-pll.c
+          echo '--- Rockchip boot.img patched; armbian Image/DTB/System.map restored to unpatched ---'
 
       - name: tar ap6275p_wifi_firmware
         run: |
